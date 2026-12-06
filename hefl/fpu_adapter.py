@@ -84,6 +84,9 @@ class FPURuntimeConfig:
     backend: str = "auto"  # "auto" | "triton_v2" | "ref" | "torch"
     input_dtype: str = "float32"  # "float32" | "bfloat16" | "float16"
     clip_norm: Optional[float] = None
+    # "clip_then_weight" (standard DP-SGD: clip Δ_i to C then scale by w_i) or
+    # "weight_then_clip" (matches legacy SimHEBackend: scale by w_i then clip ||w_i Δ_i||_2 <= C)
+    clip_order: str = "clip_then_weight"
     noise_multiplier: float = 0.0
     quant_bits: Optional[int] = None
     quant_group_size: Optional[int] = None  # None | 1024 | 2048 | 4096
@@ -107,6 +110,9 @@ class FPURuntimeConfig:
     ) -> "FPURuntimeConfig":
         cfg = dict(raw or {})
         clip_norm = cfg.get("clip_norm", sim_he_clip_norm)
+        clip_order = str(cfg.get("clip_order", "clip_then_weight")).strip().lower()
+        if clip_order not in ("clip_then_weight", "weight_then_clip"):
+            raise ValueError(f"Unsupported clip_order={clip_order!r}; choose 'clip_then_weight' or 'weight_then_clip'")
         quant_bits = cfg.get("quant_bits")
         if quant_bits is None:
             quant_bits = int(sim_he_quant_bits or 0)
@@ -127,6 +133,7 @@ class FPURuntimeConfig:
             backend=str(cfg.get("backend", "auto")).lower(),
             input_dtype=str(cfg.get("input_dtype", "float32")).lower(),
             clip_norm=float(clip_norm) if clip_norm is not None else None,
+            clip_order=clip_order,
             noise_multiplier=float(cfg.get("noise_multiplier", 0.0) or 0.0),
             quant_bits=quant_bits,
             quant_group_size=qgs,
@@ -146,7 +153,12 @@ def baseline_fpu_overrides(baseline: str, base_fpu_cfg: Optional[Dict[str, Any]]
     """Return effective FPU config dict for a given baseline name."""
     cfg = dict(base_fpu_cfg or {})
     name = baseline.lower()
-    if name in {"fpu_fixed_template_runtime", "simhe_fpu_fixed_template", "fpu_triton_v2"}:
+    if name in {
+        "fpu_fixed_template_runtime",
+        "fpu_fixed_tight_runtime",
+        "simhe_fpu_fixed_template",
+        "fpu_triton_v2",
+    }:
         cfg["enabled"] = True
         cfg.setdefault("backend", "auto")
     elif name in {"fpu_int8_group4096", "fpu_dp_int8_group4096"}:
@@ -171,6 +183,7 @@ def baseline_fpu_overrides(baseline: str, base_fpu_cfg: Optional[Dict[str, Any]]
 def is_fpu_baseline(baseline: str) -> bool:
     return baseline.lower() in {
         "fpu_fixed_template_runtime",
+        "fpu_fixed_tight_runtime",
         "simhe_fpu_fixed_template",
         "fpu_triton_v2",
         "fpu_int8_group4096",
@@ -337,17 +350,30 @@ class FPURunner:
             clip_norm = 1.0
             fixed_clip_scale = 1.0
         else:
-            clip_norm = float(self.config.clip_norm)
+            raw_clip = float(self.config.clip_norm)
+            if self.config.clip_order == "weight_then_clip" and abs(float(client_weight)) > 0.0:
+                clip_norm = raw_clip / abs(float(client_weight))
+            else:
+                clip_norm = raw_clip
             fixed_clip_scale = None
         use_stateless = bool(self.config.stateless_noise) and self.resolved_backend == "triton_v2"
         seed = int(noise_seed) if noise_seed is not None else 2026
+        # When weight_then_clip shifts clip_norm to C/|w|, preserve DP noise_std = noise_multiplier * C
+        eff_noise_mult = float(self.config.noise_multiplier)
+        if (
+            self.config.clip_norm is not None
+            and self.config.clip_order == "weight_then_clip"
+            and abs(float(client_weight)) > 0.0
+            and eff_noise_mult > 0.0
+        ):
+            eff_noise_mult = eff_noise_mult * abs(float(client_weight))
         return self.fpu_mod.FusedUpdateConfig(
             clip_norm=clip_norm,
-            noise_multiplier=float(self.config.noise_multiplier),
+            noise_multiplier=eff_noise_mult,
             quant_bits=quant_bits,
             physical_quantized_output=use_phys,
             client_weight=float(client_weight),
-            noise_seed=seed if (self.config.noise_multiplier > 0 or use_stateless) else None,
+            noise_seed=seed if (eff_noise_mult > 0 or use_stateless) else None,
             stateless_noise=use_stateless,
             rng_rounds=int(self.config.rng_rounds),
             fixed_clip_scale=fixed_clip_scale,
@@ -509,7 +535,10 @@ class FPURunner:
         num_params = flat.numel()
         l2_norm = float(torch.linalg.vector_norm(flat).item()) if num_params > 0 else 0.0
         if self.config.clip_norm is not None and l2_norm > 0.0:
-            clip_scale = min(1.0, float(self.config.clip_norm) / (l2_norm + 1e-8))
+            eff_clip = float(self.config.clip_norm)
+            if self.config.clip_order == "weight_then_clip" and abs(float(client_weight)) > 0.0:
+                eff_clip = eff_clip / abs(float(client_weight))
+            clip_scale = min(1.0, eff_clip / (l2_norm + 1e-8))
         else:
             clip_scale = 1.0
         x = flat * (clip_scale * float(client_weight))

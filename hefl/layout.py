@@ -31,7 +31,7 @@ class HeuristicLayoutPlanner:
     def _bundle_count(self, num_params: int, template_policy: str, target_bundle_count: Optional[int]) -> int:
         tight = max(1, math.ceil(num_params / self.crypto.slots))
         policy = template_policy.lower()
-        if policy in {"tight", "layer_order", "manual_packed"}:
+        if policy in {"tight", "fixed_tight", "public_fixed_tight", "layer_order", "manual_packed"}:
             return tight
         if policy in {"padded_fixed", "fixed"}:
             if target_bundle_count is None:
@@ -139,6 +139,14 @@ def baseline_layout_config(baseline: str, base_layout_config: Dict[str, Any]) ->
     elif name == "simhe_fixed_template_runtime":
         cfg["strategy"] = "fixed_template_runtime"
         cfg["template_policy"] = cfg.get("template_policy", "bucketed_fixed")
+    elif name == "simhe_fixed_tight_runtime":
+        cfg["strategy"] = "fixed_tight_runtime"
+        cfg["template_policy"] = "fixed_tight"
+        cfg["target_bundle_count"] = None
+    elif name == "fpu_fixed_tight_runtime":
+        cfg["strategy"] = "fpu_fixed_tight_runtime"
+        cfg["template_policy"] = "fixed_tight"
+        cfg["target_bundle_count"] = None
     elif name in {
         "fpu_fixed_template_runtime",
         "simhe_fpu_fixed_template",

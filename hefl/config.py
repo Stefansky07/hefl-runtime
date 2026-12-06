@@ -58,6 +58,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "backend": "auto",
         "input_dtype": "float32",
         "clip_norm": None,
+        "clip_order": "clip_then_weight",
         "noise_multiplier": 0.0,
         "quant_bits": None,
         "quant_group_size": None,

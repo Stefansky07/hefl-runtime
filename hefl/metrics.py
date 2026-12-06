@@ -32,11 +32,27 @@ def error_decomposition(
     plain: Dict[str, torch.Tensor],
     packed_plain: Dict[str, torch.Tensor],
     simhe: Dict[str, torch.Tensor],
+    clipped: Dict[str, torch.Tensor] | None = None,
+    quantized: Dict[str, torch.Tensor] | None = None,
 ) -> Dict[str, float]:
+    """Compute adjacent stage-by-stage error attribution:
+    plain --(clip)--> clipped --(quant)--> quantized --(pack)--> packed_plain --(he)--> simhe.
+    """
+    stage_clipped = plain if clipped is None else clipped
+    stage_quantized = stage_clipped if quantized is None else quantized
+
     row: Dict[str, float] = {}
-    row.update({"clip_l2": 0.0, "clip_linf": 0.0, "clip_mse": 0.0})
-    row.update({"quant_l2": 0.0, "quant_linf": 0.0, "quant_mse": 0.0})
-    row.update(state_error(plain, packed_plain, prefix="pack"))
+    if clipped is None:
+        row.update({"clip_l2": 0.0, "clip_linf": 0.0, "clip_mse": 0.0})
+    else:
+        row.update(state_error(plain, stage_clipped, prefix="clip"))
+
+    if quantized is None:
+        row.update({"quant_l2": 0.0, "quant_linf": 0.0, "quant_mse": 0.0})
+    else:
+        row.update(state_error(stage_clipped, stage_quantized, prefix="quant"))
+
+    row.update(state_error(stage_quantized, packed_plain, prefix="pack"))
     row.update(state_error(packed_plain, simhe, prefix="he"))
     row.update(state_error(plain, simhe, prefix="total"))
     return row

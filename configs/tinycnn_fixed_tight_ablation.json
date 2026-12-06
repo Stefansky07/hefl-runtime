@@ -1,0 +1,46 @@
+{
+  "run_name": "tinycnn_fixed_tight_ablation",
+  "seed": 2026,
+  "device": "auto",
+  "dataset": {
+    "name": "fake_cifar",
+    "num_samples": 512,
+    "num_classes": 10,
+    "batch_size": 64
+  },
+  "model": {
+    "name": "tiny_cnn"
+  },
+  "fed": {
+    "num_clients": 4,
+    "rounds": 2,
+    "local_epochs": 1,
+    "partition": "iid",
+    "clients_per_round": 4,
+    "lr": 0.05
+  },
+  "layout": {
+    "template_policy": "bucketed_fixed"
+  },
+  "sim_he": {
+    "enabled": true,
+    "quant_bits": 8,
+    "clip_norm": 1.0,
+    "add_noise": true
+  },
+  "fpu": {
+    "backend": "auto",
+    "input_dtype": "float32",
+    "clip_norm": 1.0,
+    "clip_order": "weight_then_clip",
+    "noise_multiplier": 0.0,
+    "quant_group_size": null,
+    "physical_quantized_output": true
+  },
+  "baselines": [
+    "plain_fedavg",
+    "simhe_fixed_template_runtime",
+    "simhe_fixed_tight_runtime",
+    "fpu_fixed_tight_runtime"
+  ]
+}

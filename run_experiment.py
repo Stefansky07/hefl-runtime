@@ -79,7 +79,10 @@ def _metadata_records(
             template_id = layout.template_id
             mode = (
                 "fixed"
-                if (baseline == "simhe_fixed_template_runtime" or is_fpu_baseline(baseline))
+                if (
+                    baseline in {"simhe_fixed_template_runtime", "simhe_fixed_tight_runtime"}
+                    or is_fpu_baseline(baseline)
+                )
                 else f"fixed_reference_{baseline}"
             )
         rows.append(
@@ -277,7 +280,13 @@ def run(config_path: str | Path) -> Path:
             else:
                 sim_result = backend.aggregate_updates(weighted_updates, layout, reference=plain_aggregate)
 
-            errors = error_decomposition(plain_aggregate, sim_result.pack_plain_update, sim_result.aggregate_update)
+            errors = error_decomposition(
+                plain_aggregate,
+                sim_result.pack_plain_update,
+                sim_result.aggregate_update,
+                clipped=sim_result.clipped_update,
+                quantized=sim_result.quantized_update,
+            )
             round_ms = train_ms + sum(sim_result.timings.values())
             row = {
                 "run_id": run_id,
@@ -285,6 +294,8 @@ def run(config_path: str | Path) -> Path:
                 "baseline": baseline,
                 "scheme": sim_result.metadata.get("scheme", "SimHE"),
                 "preprocess_backend": sim_result.metadata.get("preprocess_backend", "torch"),
+                "agg_wall_ms": float(sim_result.metadata.get("agg_wall_ms", 0.0)),
+                "he_add_ops": int(sim_result.metadata.get("he_add_ops", 0)),
                 "fpu_kernel_ms": float(sim_result.metadata.get("fpu_kernel_ms", 0.0)),
                 "fpu_hbm_gbps": float(sim_result.metadata.get("fpu_hbm_gbps", 0.0)),
                 "train_ms": train_ms,

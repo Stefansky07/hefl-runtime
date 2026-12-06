@@ -20,6 +20,8 @@ class SimHEResult:
     timings: Dict[str, float]
     bytes: Dict[str, int]
     metadata: Dict[str, Any]
+    clipped_update: Dict[str, torch.Tensor] | None = None
+    quantized_update: Dict[str, torch.Tensor] | None = None
 
 
 class SimHEBackend:
@@ -141,15 +143,16 @@ class SimHEBackend:
             raise ValueError("No ciphertexts to aggregate")
         out: List[SimCiphertext] = []
         per_ct = self._calibrated_per_ct()
+        # Initializing accumulator with client 0 requires (K - 1) homomorphic additions per bundle
+        num_adds_per_bundle = max(len(client_ciphertexts) - 1, 0)
         for bundle_id in range(layout.bundle_count):
-            summed = torch.zeros(layout.slot_capacity, dtype=torch.float32)
-            used = 0
-            padding = layout.slot_capacity
-            for client_cts in client_ciphertexts:
+            first = client_ciphertexts[0][bundle_id]
+            summed = first.slots.clone().float()
+            used = first.used_slots
+            padding = first.padding_slots
+            for client_cts in client_ciphertexts[1:]:
                 ct = client_cts[bundle_id]
                 summed += ct.slots.float()
-                used = ct.used_slots
-                padding = ct.padding_slots
             out.append(
                 SimCiphertext(
                     bundle_id=bundle_id,
@@ -161,7 +164,7 @@ class SimHEBackend:
                     scale_bits=self.crypto.scale_bits,
                     level=self.crypto.num_primes - 1,
                     noise_std=0.0,
-                    timing={"aggregate_ms": per_ct["add_ms"] * len(client_ciphertexts)},
+                    timing={"aggregate_ms": per_ct["add_ms"] * num_adds_per_bundle},
                 )
             )
         return out
@@ -201,11 +204,20 @@ class SimHEBackend:
         }
         client_ciphertexts: List[List[SimCiphertext]] = []
         last_ciphertexts: List[SimCiphertext] = []
+        clipped_sum: torch.Tensor | None = None
+        quantized_sum: torch.Tensor | None = None
 
         for update in weighted_updates:
             t0 = time.perf_counter()
-            processed = self.preprocess(update)
+            flat = flatten_state_dict(update).float()
+            clipped_flat = self._clip_flat(flat)
+            quant_flat = self._quantize_flat(clipped_flat)
+            processed = unflatten_to_state_dict(quant_flat, update)
             timings["preprocess_ms"] += (time.perf_counter() - t0) * 1000.0
+
+            clipped_sum = clipped_flat.clone() if clipped_sum is None else (clipped_sum + clipped_flat)
+            quantized_sum = quant_flat.clone() if quantized_sum is None else (quantized_sum + quant_flat)
+
             t0 = time.perf_counter()
             bundles = self.pack(processed, layout)
             timings["pack_ms"] += (time.perf_counter() - t0) * 1000.0
@@ -219,8 +231,9 @@ class SimHEBackend:
 
         t0 = time.perf_counter()
         aggregate_ciphertexts = self.aggregate(client_ciphertexts, layout)
-        timings["agg_ms"] += (time.perf_counter() - t0) * 1000.0
-        timings["agg_ms"] += sum(ct.timing.get("aggregate_ms", 0.0) for ct in aggregate_ciphertexts)
+        agg_wall_ms = (time.perf_counter() - t0) * 1000.0
+        # Keep simulator wall-clock time separate from predicted HE ciphertext addition time B*(K-1)*add_ms
+        timings["agg_ms"] = sum(ct.timing.get("aggregate_ms", 0.0) for ct in aggregate_ciphertexts)
 
         per_ct = self._calibrated_per_ct()
         timings["decrypt_sim_ms"] += layout.bundle_count * per_ct["decrypt_ms"]
@@ -230,6 +243,8 @@ class SimHEBackend:
         timings["rebuild_ms"] += (time.perf_counter() - t0) * 1000.0
 
         pack_plain_update = self.rebuild([ct.slots for ct in aggregate_ciphertexts], layout, reference)
+        clipped_update = unflatten_to_state_dict(clipped_sum, reference) if clipped_sum is not None else None
+        quantized_update = unflatten_to_state_dict(quantized_sum, reference) if quantized_sum is not None else None
 
         bytes_meta = {
             "plain_float32_bytes_per_client": layout.num_params * 4,
@@ -241,6 +256,9 @@ class SimHEBackend:
         metadata = {
             "scheme": "SimHE",
             "preprocess_backend": "torch",
+            "agg_wall_ms": agg_wall_ms,
+            "agg_sim_ms": timings["agg_ms"],
+            "he_add_ops": layout.bundle_count * max(len(weighted_updates) - 1, 0),
             "calibration_source": self.calibration.get("backend") if self.calibration else "analytic",
             "calibration_path": self.calibration.get("path") if self.calibration else None,
             "ciphertext_count": layout.bundle_count,
@@ -258,6 +276,8 @@ class SimHEBackend:
             timings=timings,
             bytes=bytes_meta,
             metadata=metadata,
+            clipped_update=clipped_update,
+            quantized_update=quantized_update,
         )
 
     def aggregate_updates_fpu(
@@ -274,6 +294,7 @@ class SimHEBackend:
         comparisons are apples-to-apples:
         - `preprocess_ms`: state_dict flatten / H2D prep time
         - `pack_ms`: fused FPU GPU kernel time (L2 clip + client weight + DP noise + quant + zero-pad pack)
+        - `agg_ms`: predicted HE ciphertext addition time `B * (K - 1) * add_ms` (wall-clock recorded in `agg_wall_ms`)
         """
         if not raw_updates:
             raise ValueError("No client updates to aggregate")
@@ -298,6 +319,7 @@ class SimHEBackend:
         total_fpu_kernel_ms = 0.0
         total_fpu_dequant_ms = 0.0
         total_fpu_hbm_bytes = 0
+        agg_wall_ms = 0.0
         last_output_bytes = layout.num_params * 4
         resolved_backend = fpu_runner.resolved_backend
 
@@ -323,17 +345,18 @@ class SimHEBackend:
                 sum_slots.add_(res.float_slots)
             if sum_slots.is_cuda:
                 torch.cuda.synchronize(sum_slots.device)
-            timings["agg_ms"] += (time.perf_counter() - t_agg) * 1000.0
+            agg_wall_ms += (time.perf_counter() - t_agg) * 1000.0
 
         assert sum_slots is not None
 
-        # Analytic / calibrated SimHE crypto & network cost (identical formula per bundle)
+        # Analytic / calibrated SimHE crypto & network cost (exact B*(K-1) additions)
         bundles = layout.bundle_count
+        num_adds = bundles * max(num_clients - 1, 0)
         timings["encode_sim_ms"] = bundles * per_ct["encode_ms"] * num_clients
         timings["encrypt_sim_ms"] = bundles * per_ct["encrypt_ms"] * num_clients
         timings["serialize_ms"] = bundles * per_ct["serialize_ms"] * num_clients
         timings["tx_sim_ms"] = (bundles * per_ct["upload_ms"] + self.crypto.network_rtt_ms) * num_clients
-        timings["agg_ms"] += bundles * per_ct["add_ms"] * num_clients
+        timings["agg_ms"] = num_adds * per_ct["add_ms"]
         timings["decrypt_sim_ms"] = bundles * per_ct["decrypt_ms"]
 
         t_reb = time.perf_counter()
@@ -367,6 +390,9 @@ class SimHEBackend:
         metadata = {
             "scheme": "SimHE+FPU",
             "preprocess_backend": resolved_backend,
+            "agg_wall_ms": agg_wall_ms,
+            "agg_sim_ms": timings["agg_ms"],
+            "he_add_ops": num_adds,
             "fpu_kernel_ms": total_fpu_kernel_ms,
             "fpu_dequant_ms": total_fpu_dequant_ms,
             "fpu_hbm_gbps": avg_hbm_gbps,
@@ -375,6 +401,7 @@ class SimHEBackend:
             "fpu_input_dtype": fpu_runner.config.input_dtype,
             "fpu_rng_rounds": int(fpu_runner.config.rng_rounds),
             "fpu_use_cuda_graph": bool(fpu_runner.config.use_cuda_graph),
+            "fpu_clip_order": str(fpu_runner.config.clip_order),
             "calibration_source": self.calibration.get("backend") if self.calibration else "analytic",
             "calibration_path": self.calibration.get("path") if self.calibration else None,
             "ciphertext_count": layout.bundle_count,
@@ -392,4 +419,6 @@ class SimHEBackend:
             timings=timings,
             bytes=bytes_meta,
             metadata=metadata,
+            clipped_update=None,
+            quantized_update=pack_plain_update,
         )

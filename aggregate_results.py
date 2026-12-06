@@ -23,7 +23,9 @@ def _metadata_stability(run_dir: Path, baseline: str) -> float:
     report = read_json(path)
     mode_by_baseline = {
         "simhe_fixed_template_runtime": "fixed",
+        "simhe_fixed_tight_runtime": "fixed",
         "fpu_fixed_template_runtime": "fixed",
+        "fpu_fixed_tight_runtime": "fixed",
         "simhe_fpu_fixed_template": "fixed",
         "fpu_triton_v2": "fixed",
         "fpu_int8_group4096": "fixed",
