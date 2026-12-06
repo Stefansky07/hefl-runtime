@@ -77,8 +77,81 @@ def check_runtime() -> None:
     print(f"[OK] Runtime FPU integration verified (backend={res.metadata['preprocess_backend']})")
 
 
+def check_leakage_auditor() -> None:
+    try:
+        import numpy  # noqa: F401
+    except ImportError:
+        print("[SKIP] numpy not installed; skipping LeakageAuditor test")
+        return
+    sys.path.insert(0, str(ROOT))
+    from hefl.leakage import LeakageAuditor, MetadataRecord
+
+    auditor = LeakageAuditor()
+    # Two distinct fixed baselines with different template_ids and bundle counts
+    for r in (1, 2):
+        for cid in (0, 1):
+            auditor.add(
+                MetadataRecord(
+                    run_id="t",
+                    round=r,
+                    baseline="simhe_fixed_template_runtime",
+                    client_id=cid,
+                    template_mode="fixed",
+                    template_id="tpl_64",
+                    bundle_count=64,
+                    serialized_bytes=64 * 262144,
+                    slot_utilization=0.522,
+                    padding_slots=125270,
+                    update_norm=1.0 + cid,
+                    attack_label="high_norm" if cid else "low_norm",
+                )
+            )
+            auditor.add(
+                MetadataRecord(
+                    run_id="t",
+                    round=r,
+                    baseline="fpu_fixed_template_runtime",
+                    client_id=cid,
+                    template_mode="fixed",
+                    template_id="tpl_64_fpu",
+                    bundle_count=64,
+                    serialized_bytes=64 * 262144,
+                    slot_utilization=0.522,
+                    padding_slots=125270,
+                    update_norm=1.0 + cid,
+                    attack_label="high_norm" if cid else "low_norm",
+                )
+            )
+            auditor.add(
+                MetadataRecord(
+                    run_id="t",
+                    round=r,
+                    baseline="simhe_fixed_tight_runtime",
+                    client_id=cid,
+                    template_mode="fixed_tight",
+                    template_id="tpl_34",
+                    bundle_count=34,
+                    serialized_bytes=34 * 262144,
+                    slot_utilization=0.983,
+                    padding_slots=2390,
+                    update_norm=1.0 + cid,
+                    attack_label="high_norm" if cid else "low_norm",
+                )
+            )
+    rep = auditor.summarize()
+    assert rep["by_baseline"]["simhe_fixed_template_runtime"]["template_stability_rate"] == 1.0
+    assert rep["by_baseline"]["fpu_fixed_template_runtime"]["template_stability_rate"] == 1.0
+    assert rep["by_baseline"]["simhe_fixed_tight_runtime"]["template_stability_rate"] == 1.0
+    assert rep["by_baseline"]["simhe_fixed_tight_runtime"]["serialized_bytes_variance"] == 0.0
+    assert rep["by_template_mode"]["fixed"]["template_stability_rate"] == 1.0
+    assert rep["by_template_mode"]["fixed"]["serialized_bytes_variance"] == 0.0
+    assert rep["by_template_mode"]["fixed_tight"]["template_stability_rate"] == 1.0
+    print("[OK] LeakageAuditor per-baseline & per-mode grouping verified")
+
+
 def main() -> None:
     check_syntax_and_configs()
+    check_leakage_auditor()
     check_runtime()
 
 

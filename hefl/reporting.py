@@ -72,13 +72,24 @@ def write_markdown_report(
                 vals.append(f"{val:.6g}" if isinstance(val, float) else str(val))
             lines.append("| " + " | ".join(vals) + " |")
     lines.extend(["", "## Leakage Proxy", ""])
-    for mode, row in leakage_report.get("by_template_mode", {}).items():
-        lines.append(
-            f"- `{mode}`: bytes variance={row.get('serialized_bytes_variance', 0):.6g}, "
-            f"occupancy variance={row.get('slot_utilization_variance', 0):.6g}, "
-            f"template stability={row.get('template_stability_rate', 0):.3f}, "
-            f"toy attack accuracy={row.get('toy_attack_accuracy', 0):.3f}"
-        )
+    by_baseline = leakage_report.get("by_baseline", {})
+    if by_baseline:
+        for baseline, row in by_baseline.items():
+            mode = row.get("template_mode", "unknown")
+            lines.append(
+                f"- `{baseline}` (`{mode}`): bytes variance={row.get('serialized_bytes_variance', 0):.6g}, "
+                f"occupancy variance={row.get('slot_utilization_variance', 0):.6g}, "
+                f"template stability={row.get('template_stability_rate', 0):.3f}, "
+                f"toy attack accuracy={row.get('toy_attack_accuracy', 0):.3f}"
+            )
+    else:
+        for mode, row in leakage_report.get("by_template_mode", {}).items():
+            lines.append(
+                f"- `{mode}`: bytes variance={row.get('serialized_bytes_variance', 0):.6g}, "
+                f"occupancy variance={row.get('slot_utilization_variance', 0):.6g}, "
+                f"template stability={row.get('template_stability_rate', 0):.3f}, "
+                f"toy attack accuracy={row.get('toy_attack_accuracy', 0):.3f}"
+            )
     lines.extend(["", "## Artifacts", ""])
     for artifact in artifacts:
         lines.append(f"- `{artifact}`")

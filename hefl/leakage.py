@@ -67,7 +67,12 @@ class LeakageAuditor:
         rows = self.records
         if not rows:
             return {"num_records": 0}
-        out: Dict[str, Any] = {"num_records": len(rows), "by_template_mode": {}, "by_baseline_template_mode": {}}
+        out: Dict[str, Any] = {
+            "num_records": len(rows),
+            "by_baseline": {},
+            "by_template_mode": {},
+            "by_baseline_template_mode": {},
+        }
 
         def summarize_subset(subset: List[MetadataRecord]) -> Dict[str, Any]:
             bundles = np.asarray([r.bundle_count for r in subset], dtype=np.float64)
@@ -85,11 +90,39 @@ class LeakageAuditor:
                 "leakage_surrogate_score": float(np.var(bytes_) / (float(np.mean(bytes_)) + 1e-9) + np.var(occ)),
             }
 
-        for mode in sorted(set(r.template_mode for r in rows)):
-            subset = [r for r in rows if r.template_mode == mode]
-            out["by_template_mode"][mode] = summarize_subset(subset)
         for baseline in sorted(set(r.baseline for r in rows)):
-            for mode in sorted(set(r.template_mode for r in rows if r.baseline == baseline)):
-                subset = [r for r in rows if r.baseline == baseline and r.template_mode == mode]
+            b_subset = [r for r in rows if r.baseline == baseline]
+            modes = sorted(set(r.template_mode for r in b_subset))
+            b_stats = summarize_subset(b_subset)
+            b_stats["template_mode"] = modes[0] if len(modes) == 1 else ",".join(modes)
+            out["by_baseline"][baseline] = b_stats
+            for mode in modes:
+                subset = [r for r in b_subset if r.template_mode == mode]
                 out["by_baseline_template_mode"][f"{baseline}:{mode}"] = summarize_subset(subset)
+
+        # Aggregate per template_mode from per-baseline stats so distinct baselines
+        # sharing a mode (e.g., multiple fixed-template baselines with distinct
+        # template_ids or ciphertext counts) do not contaminate each other's
+        # stability/variance metrics. Identical to summarize_subset when 1 baseline
+        # belongs to the mode.
+        metric_keys = (
+            "bundle_count_variance",
+            "serialized_bytes_variance",
+            "slot_utilization_variance",
+            "template_stability_rate",
+            "toy_attack_accuracy",
+            "leakage_surrogate_score",
+        )
+        for mode in sorted(set(r.template_mode for r in rows)):
+            mode_baselines = sorted(set(r.baseline for r in rows if r.template_mode == mode))
+            per_baseline_stats = [out["by_baseline_template_mode"][f"{b}:{mode}"] for b in mode_baselines]
+            total_records = sum(int(s["records"]) for s in per_baseline_stats)
+            denom = max(total_records, 1)
+            agg: Dict[str, Any] = {
+                "records": total_records,
+                "baselines": mode_baselines,
+            }
+            for key in metric_keys:
+                agg[key] = float(sum(float(s[key]) * int(s["records"]) for s in per_baseline_stats) / denom)
+            out["by_template_mode"][mode] = agg
         return out

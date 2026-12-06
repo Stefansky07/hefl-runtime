@@ -77,14 +77,11 @@ def _metadata_records(
             visible_padding = layout.padding_slots
             visible_util = layout.slot_utilization
             template_id = layout.template_id
-            mode = (
-                "fixed"
-                if (
-                    baseline in {"simhe_fixed_template_runtime", "simhe_fixed_tight_runtime"}
-                    or is_fpu_baseline(baseline)
-                )
-                else f"fixed_reference_{baseline}"
-            )
+            policy = str(getattr(layout, "template_policy", "")).lower()
+            if baseline in {"simhe_fixed_template_runtime", "simhe_fixed_tight_runtime"} or is_fpu_baseline(baseline):
+                mode = "fixed_tight" if policy in {"tight", "fixed_tight", "public_fixed_tight"} else "fixed"
+            else:
+                mode = f"fixed_reference_{baseline}"
         rows.append(
             MetadataRecord(
                 run_id=run_id,

@@ -21,11 +21,18 @@ def _metadata_stability(run_dir: Path, baseline: str) -> float:
     if not path.exists():
         return 0.0
     report = read_json(path)
+    by_baseline = report.get("by_baseline", {})
+    if baseline in by_baseline:
+        return float(by_baseline[baseline].get("template_stability_rate", 0.0))
+    prefix = f"{baseline}:"
+    for key, val in report.get("by_baseline_template_mode", {}).items():
+        if key.startswith(prefix):
+            return float(val.get("template_stability_rate", 0.0))
     mode_by_baseline = {
         "simhe_fixed_template_runtime": "fixed",
-        "simhe_fixed_tight_runtime": "fixed",
+        "simhe_fixed_tight_runtime": "fixed_tight",
         "fpu_fixed_template_runtime": "fixed",
-        "fpu_fixed_tight_runtime": "fixed",
+        "fpu_fixed_tight_runtime": "fixed_tight",
         "simhe_fpu_fixed_template": "fixed",
         "fpu_triton_v2": "fixed",
         "fpu_int8_group4096": "fixed",
