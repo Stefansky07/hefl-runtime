@@ -200,7 +200,6 @@ class SimHEBackend:
             "rebuild_ms": 0.0,
         }
         client_ciphertexts: List[List[SimCiphertext]] = []
-        pack_plain_weighted: List[Dict[str, torch.Tensor]] = []
         last_ciphertexts: List[SimCiphertext] = []
 
         for update in weighted_updates:
@@ -209,9 +208,7 @@ class SimHEBackend:
             timings["preprocess_ms"] += (time.perf_counter() - t0) * 1000.0
             t0 = time.perf_counter()
             bundles = self.pack(processed, layout)
-            unpacked = self.rebuild(bundles, layout, processed)
             timings["pack_ms"] += (time.perf_counter() - t0) * 1000.0
-            pack_plain_weighted.append(unpacked)
             cts = self.encode_encrypt(bundles, layout)
             timings["encode_sim_ms"] += sum(ct.timing.get("encode_ms", 0.0) for ct in cts)
             timings["encrypt_sim_ms"] += sum(ct.timing.get("encrypt_ms", 0.0) for ct in cts)
@@ -232,8 +229,7 @@ class SimHEBackend:
         aggregate_update = self.rebuild(decrypted, layout, reference)
         timings["rebuild_ms"] += (time.perf_counter() - t0) * 1000.0
 
-        pack_plain_slots = self.aggregate(client_ciphertexts, layout)
-        pack_plain_update = self.rebuild([ct.slots for ct in pack_plain_slots], layout, reference)
+        pack_plain_update = self.rebuild([ct.slots for ct in aggregate_ciphertexts], layout, reference)
 
         bytes_meta = {
             "plain_float32_bytes_per_client": layout.num_params * 4,
@@ -244,6 +240,7 @@ class SimHEBackend:
         }
         metadata = {
             "scheme": "SimHE",
+            "preprocess_backend": "torch",
             "calibration_source": self.calibration.get("backend") if self.calibration else "analytic",
             "calibration_path": self.calibration.get("path") if self.calibration else None,
             "ciphertext_count": layout.bundle_count,
@@ -258,6 +255,140 @@ class SimHEBackend:
             pack_plain_update=pack_plain_update,
             ciphertexts=last_ciphertexts,
             aggregate_ciphertexts=aggregate_ciphertexts,
+            timings=timings,
+            bytes=bytes_meta,
+            metadata=metadata,
+        )
+
+    def aggregate_updates_fpu(
+        self,
+        raw_updates: Sequence[Dict[str, torch.Tensor]],
+        client_weights: Sequence[float],
+        layout: LayoutPlan,
+        reference: Dict[str, torch.Tensor],
+        fpu_runner: Any,
+    ) -> SimHEResult:
+        """GPU-accelerated fused preprocess + slot-packing + vectorized aggregation via FPU v0.2.0.
+
+        Keeps disjoint timing buckets identical to `aggregate_updates` so `round_ms`
+        comparisons are apples-to-apples:
+        - `preprocess_ms`: state_dict flatten / H2D prep time
+        - `pack_ms`: fused FPU GPU kernel time (L2 clip + client weight + DP noise + quant + zero-pad pack)
+        """
+        if not raw_updates:
+            raise ValueError("No client updates to aggregate")
+        if len(raw_updates) != len(client_weights):
+            raise ValueError("raw_updates and client_weights must have equal length")
+
+        timings: Dict[str, float] = {
+            "preprocess_ms": 0.0,
+            "pack_ms": 0.0,
+            "encode_sim_ms": 0.0,
+            "encrypt_sim_ms": 0.0,
+            "serialize_ms": 0.0,
+            "tx_sim_ms": 0.0,
+            "agg_ms": 0.0,
+            "decrypt_sim_ms": 0.0,
+            "rebuild_ms": 0.0,
+        }
+
+        per_ct = self._calibrated_per_ct()
+        num_clients = len(raw_updates)
+        sum_slots: torch.Tensor | None = None
+        total_fpu_kernel_ms = 0.0
+        total_fpu_dequant_ms = 0.0
+        total_fpu_hbm_bytes = 0
+        last_output_bytes = layout.num_params * 4
+        resolved_backend = fpu_runner.resolved_backend
+
+        for idx, (update, weight) in enumerate(zip(raw_updates, client_weights)):
+            res = fpu_runner.run(
+                update=update,
+                client_weight=float(weight),
+                layout=layout,
+                noise_seed=self.seed + idx * 1009,
+            )
+            timings["preprocess_ms"] += res.flatten_h2d_ms
+            timings["pack_ms"] += res.kernel_ms
+            total_fpu_kernel_ms += res.kernel_ms
+            total_fpu_dequant_ms += res.dequant_ms
+            total_fpu_hbm_bytes += res.hbm_bytes
+            last_output_bytes = res.output_bytes
+            resolved_backend = res.backend
+
+            t_agg = time.perf_counter()
+            if sum_slots is None:
+                sum_slots = res.float_slots.clone()
+            else:
+                sum_slots.add_(res.float_slots)
+            if sum_slots.is_cuda:
+                torch.cuda.synchronize(sum_slots.device)
+            timings["agg_ms"] += (time.perf_counter() - t_agg) * 1000.0
+
+        assert sum_slots is not None
+
+        # Analytic / calibrated SimHE crypto & network cost (identical formula per bundle)
+        bundles = layout.bundle_count
+        timings["encode_sim_ms"] = bundles * per_ct["encode_ms"] * num_clients
+        timings["encrypt_sim_ms"] = bundles * per_ct["encrypt_ms"] * num_clients
+        timings["serialize_ms"] = bundles * per_ct["serialize_ms"] * num_clients
+        timings["tx_sim_ms"] = (bundles * per_ct["upload_ms"] + self.crypto.network_rtt_ms) * num_clients
+        timings["agg_ms"] += bundles * per_ct["add_ms"] * num_clients
+        timings["decrypt_sim_ms"] = bundles * per_ct["decrypt_ms"]
+
+        t_reb = time.perf_counter()
+        noise_std = (2.0 ** (-self.crypto.scale_bits)) * self.crypto.noise_multiplier if self.add_noise else 0.0
+        sum_flat_cpu = sum_slots.reshape(-1)[: layout.num_params].detach().cpu().float()
+        if noise_std > 0.0:
+            gen = torch.Generator(device="cpu")
+            gen.manual_seed(self.seed + layout.bundle_count * 104729)
+            dec_flat_cpu = sum_flat_cpu + torch.randn(sum_flat_cpu.shape, generator=gen, dtype=torch.float32) * noise_std
+        else:
+            dec_flat_cpu = sum_flat_cpu
+
+        aggregate_update = unflatten_to_state_dict(dec_flat_cpu, reference)
+        timings["rebuild_ms"] = (time.perf_counter() - t_reb) * 1000.0
+        pack_plain_update = unflatten_to_state_dict(sum_flat_cpu, reference)
+
+        avg_hbm_gbps = (
+            (total_fpu_hbm_bytes / 1e9) / (total_fpu_kernel_ms / 1e3)
+            if (total_fpu_hbm_bytes > 0 and total_fpu_kernel_ms > 0)
+            else 0.0
+        )
+
+        bytes_meta = {
+            "plain_float32_bytes_per_client": layout.num_params * 4,
+            "fpu_payload_bytes_per_client": int(last_output_bytes),
+            "raw_ciphertext_bytes_per_client": layout.bundle_count * self.crypto.raw_ct_bytes,
+            "serialized_ciphertext_bytes_per_client": layout.bundle_count * self.serialized_ct_bytes,
+            "raw_ciphertext_bytes_total": layout.bundle_count * self.crypto.raw_ct_bytes * num_clients,
+            "serialized_ciphertext_bytes_total": layout.bundle_count * self.serialized_ct_bytes * num_clients,
+        }
+        metadata = {
+            "scheme": "SimHE+FPU",
+            "preprocess_backend": resolved_backend,
+            "fpu_kernel_ms": total_fpu_kernel_ms,
+            "fpu_dequant_ms": total_fpu_dequant_ms,
+            "fpu_hbm_gbps": avg_hbm_gbps,
+            "fpu_quant_bits": int(fpu_runner.config.quant_bits or 0),
+            "fpu_quant_group_size": fpu_runner.config.quant_group_size,
+            "fpu_input_dtype": fpu_runner.config.input_dtype,
+            "fpu_rng_rounds": int(fpu_runner.config.rng_rounds),
+            "fpu_use_cuda_graph": bool(fpu_runner.config.use_cuda_graph),
+            "calibration_source": self.calibration.get("backend") if self.calibration else "analytic",
+            "calibration_path": self.calibration.get("path") if self.calibration else None,
+            "ciphertext_count": layout.bundle_count,
+            "bundle_count": layout.bundle_count,
+            "slot_utilization": layout.slot_utilization,
+            "padding_slots": layout.padding_slots,
+            "template_id": layout.template_id,
+            "client_count": num_clients,
+        }
+        return SimHEResult(
+            aggregate_update=aggregate_update,
+            pack_plain_update=pack_plain_update,
+            ciphertexts=[],
+            aggregate_ciphertexts=[],
             timings=timings,
             bytes=bytes_meta,
             metadata=metadata,

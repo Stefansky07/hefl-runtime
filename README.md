@@ -107,6 +107,28 @@ configs/cifar10_tinycnn_dirichlet05.json
 configs/cifar10_tinycnn_dirichlet01.json
 configs/fashionmnist_tinymlp_dirichlet05.json
 configs/resnet18_cifar10_profile.json
+configs/resnet18_fpu_profile.json
+configs/llm_fpu_profile.json
+```
+
+## FPU v0.2.0 GPU Operator Integration
+
+`hefl-runtime` integrates directly with [FPU (`Stefansky07/-FPU`)](https://github.com/Stefansky07/-FPU) via `hefl/fpu_adapter.py` to replace the un-fused CPU `preprocess + pack` pipeline with a single fused GPU Triton operator:
+
+- **Auto-discovery**: Install `-FPU` (`pip install -e ../FPU`) or clone it alongside `hefl-runtime` (`../-FPU`), or set `FPU_REPO_PATH`. Falls back gracefully to PyTorch on CPU-only environments.
+- **Supported v0.2.0 features**:
+  - Native `bfloat16` / `float16` / `float32` input flattening (zero FP32 copy overhead)
+  - Persistent `FPUWorkspace` reuse + full-dynamic CUDA Graph capture/replay (`fpu.use_cuda_graph: true`)
+  - Hardware SFU 64-bit collision-free Philox-4x32 DP noise (`fpu.rng_rounds: 10` or `7`)
+  - Online single-pass per-group quantization (`fpu.quant_group_size: 4096`) aligned with CKKS `slots=4096`
+  - Physical `INT8` and bit-packed `INT4` outputs with vectorized GPU slot aggregation
+- **Built-in FPU baselines**: `fpu_fixed_template_runtime`, `fpu_int8_group4096`, `fpu_dp_int8_group4096`, `fpu_int4_group4096`, `fpu_dp_int4_group4096`
+
+Example side-by-side profiling runs:
+
+```bash
+python run_experiment.py --config configs/resnet18_fpu_profile.json
+python run_experiment.py --config configs/llm_fpu_profile.json
 ```
 
 ## Optional HE Calibration

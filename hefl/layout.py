@@ -139,6 +139,17 @@ def baseline_layout_config(baseline: str, base_layout_config: Dict[str, Any]) ->
     elif name == "simhe_fixed_template_runtime":
         cfg["strategy"] = "fixed_template_runtime"
         cfg["template_policy"] = cfg.get("template_policy", "bucketed_fixed")
+    elif name in {
+        "fpu_fixed_template_runtime",
+        "simhe_fpu_fixed_template",
+        "fpu_triton_v2",
+        "fpu_int8_group4096",
+        "fpu_dp_int8_group4096",
+        "fpu_int4_group4096",
+        "fpu_dp_int4_group4096",
+    }:
+        cfg["strategy"] = name
+        cfg["template_policy"] = cfg.get("template_policy", "bucketed_fixed")
     elif name == "dynamic_template_or_selective":
         cfg["strategy"] = "dynamic_template_ablation"
         cfg["template_policy"] = "dynamic_template_ablation"

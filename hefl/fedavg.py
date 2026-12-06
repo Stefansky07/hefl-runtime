@@ -75,7 +75,8 @@ def _synthetic_update(
     out: Dict[str, torch.Tensor] = {}
     for name, tensor in state.items():
         if tensor.is_floating_point():
-            out[name] = torch.randn(tensor.shape, generator=gen, dtype=torch.float32) * scale
+            target_dtype = tensor.dtype if tensor.dtype in (torch.bfloat16, torch.float16) else torch.float32
+            out[name] = (torch.randn(tensor.shape, generator=gen, dtype=torch.float32) * scale).to(dtype=target_dtype)
         else:
             out[name] = torch.zeros_like(tensor.detach().cpu(), dtype=torch.float32)
     return out

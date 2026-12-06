@@ -53,12 +53,16 @@ def write_markdown_report(
             "baseline",
             "rounds",
             "avg_round_ms",
+            "avg_preprocess_ms",
+            "avg_pack_ms",
             "avg_serialized_mb_per_client",
             "avg_ciphertext_count",
             "avg_slot_utilization",
             "avg_total_l2",
             "final_accuracy",
         ]
+        if any(float(r.get("avg_fpu_hbm_gbps", 0.0) or 0.0) > 0.0 for r in summary_rows):
+            cols.insert(5, "avg_fpu_hbm_gbps")
         lines.append("| " + " | ".join(cols) + " |")
         lines.append("| " + " | ".join(["---"] * len(cols)) + " |")
         for row in summary_rows:
@@ -92,12 +96,26 @@ def plot_results(result_dir: str | Path) -> List[str]:
         if round_path.exists() and round_path.stat().st_size > 0:
             df = pd.read_csv(round_path)
             if not df.empty:
-                latency_cols = [c for c in ["train_ms", "pack_ms", "encode_sim_ms", "encrypt_sim_ms", "tx_sim_ms", "agg_ms", "decrypt_sim_ms", "rebuild_ms"] if c in df]
+                latency_cols = [
+                    c
+                    for c in [
+                        "train_ms",
+                        "preprocess_ms",
+                        "pack_ms",
+                        "encode_sim_ms",
+                        "encrypt_sim_ms",
+                        "tx_sim_ms",
+                        "agg_ms",
+                        "decrypt_sim_ms",
+                        "rebuild_ms",
+                    ]
+                    if c in df
+                ]
                 if latency_cols:
                     grouped = df.groupby("baseline")[latency_cols].mean()
                     ax = grouped.plot(kind="bar", stacked=True, figsize=(9, 4))
                     ax.set_ylabel("mean ms / round")
-                    ax.set_title("SimHE runtime breakdown")
+                    ax.set_title("SimHE / FPU runtime breakdown")
                     plt.tight_layout()
                     out = result_dir / "latency_breakdown.png"
                     plt.savefig(out, dpi=160)
@@ -142,6 +160,13 @@ def summarize_rows(round_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             "rounds": int(sub["round"].nunique()) if "round" in sub else len(sub),
             "avg_round_ms": float(sub.get("round_ms", pd.Series([0.0])).mean()),
             "avg_train_ms": float(sub.get("train_ms", pd.Series([0.0])).mean()),
+            "avg_preprocess_ms": float(sub.get("preprocess_ms", pd.Series([0.0])).fillna(0.0).mean()),
+            "avg_pack_ms": float(sub.get("pack_ms", pd.Series([0.0])).fillna(0.0).mean()),
+            "avg_fpu_kernel_ms": float(sub.get("fpu_kernel_ms", pd.Series([0.0])).fillna(0.0).mean()),
+            "avg_fpu_hbm_gbps": float(sub.get("fpu_hbm_gbps", pd.Series([0.0])).fillna(0.0).mean()),
+            "avg_fpu_payload_mb_per_client": float(
+                sub.get("fpu_payload_bytes_per_client", pd.Series([0.0])).fillna(0.0).mean() / 1024**2
+            ),
             "avg_serialized_mb_per_client": float(sub.get("serialized_ciphertext_bytes_per_client", pd.Series([0.0])).mean() / 1024**2),
             "avg_raw_mb_per_client": float(sub.get("raw_ciphertext_bytes_per_client", pd.Series([0.0])).mean() / 1024**2),
             "avg_ciphertext_count": float(sub.get("ciphertext_count", sub.get("bundle_count", pd.Series([0.0]))).mean()),

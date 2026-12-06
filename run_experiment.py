@@ -16,6 +16,7 @@ if str(ROOT) not in sys.path:
 from hefl.config import crypto_params_from_config, environment_info, load_config, resolve_device
 from hefl.data import make_client_loaders, make_dataset, make_eval_loader, make_partitions
 from hefl.fedavg import apply_update, clone_state_dict, evaluate, fedavg_plain, run_client_round
+from hefl.fpu_adapter import FPURunner, FPURuntimeConfig, baseline_fpu_overrides, is_fpu_baseline
 from hefl.layout import HeuristicLayoutPlanner, baseline_layout_config
 from hefl.leakage import LeakageAuditor, MetadataRecord
 from hefl.metrics import error_decomposition
@@ -76,7 +77,11 @@ def _metadata_records(
             visible_padding = layout.padding_slots
             visible_util = layout.slot_utilization
             template_id = layout.template_id
-            mode = "fixed" if baseline == "simhe_fixed_template_runtime" else f"fixed_reference_{baseline}"
+            mode = (
+                "fixed"
+                if (baseline == "simhe_fixed_template_runtime" or is_fpu_baseline(baseline))
+                else f"fixed_reference_{baseline}"
+            )
         rows.append(
             MetadataRecord(
                 run_id=run_id,
@@ -114,7 +119,13 @@ def run(config_path: str | Path) -> Path:
     client_loaders = make_client_loaders(train_dataset, partitions, batch_size=batch_size, seed=int(config.get("seed", 2026)))
     eval_loader = make_eval_loader(test_dataset, batch_size=batch_size)
 
-    model = get_model(config.get("model", {}).get("name", "tiny_cnn"), num_classes=num_classes, image_size=image_size).to(device)
+    model_cfg = config.get("model", {})
+    model = get_model(
+        model_cfg.get("name", "tiny_cnn"),
+        num_classes=num_classes,
+        image_size=image_size,
+        model_config=model_cfg,
+    ).to(device)
     crypto = crypto_params_from_config(config)
     planner = HeuristicLayoutPlanner(crypto, bundle_buckets=config.get("layout", {}).get("bundle_buckets"))
 
@@ -137,6 +148,7 @@ def run(config_path: str | Path) -> Path:
     fed = config.get("fed", {})
     baselines = _sim_baselines(config)
     sim_he_cfg = config.get("sim_he", {})
+    fpu_base_cfg = config.get("fpu", {})
     he_backend_cfg = config.get("he_backend", {})
     he_backend_mode = str(he_backend_cfg.get("mode", "simhe"))
     calibration_path = he_backend_cfg.get("calibration_path")
@@ -152,6 +164,12 @@ def run(config_path: str | Path) -> Path:
     client_rows: List[Dict[str, Any]] = []
     layout_rows: List[Dict[str, Any]] = []
     auditor = LeakageAuditor()
+
+    # Reuse one FPURunner (FPUWorkspace + CUDA Graph cache) per baseline across rounds
+    fpu_runners: Dict[str, FPURunner] = {}
+    default_use_fpu = bool(fpu_base_cfg.get("enabled", False)) or str(
+        sim_he_cfg.get("preprocess_backend", "torch")
+    ).lower() in {"fpu", "fpu_triton", "fpu_triton_v2", "triton_v2"}
 
     initial_eval = evaluate(model, eval_loader, device)
     global_state = clone_state_dict(model)
@@ -172,7 +190,11 @@ def run(config_path: str | Path) -> Path:
         plain_aggregate = fedavg_plain(client_updates)
         total_samples = sum(u.sample_count for u in client_updates)
         weights = [u.sample_count / max(total_samples, 1) for u in client_updates]
-        weighted_updates = [scale_state_dict(u.update, w) for u, w in zip(client_updates, weights)]
+        need_weighted_cpu = any(
+            (b != "plain_fedavg") and not (is_fpu_baseline(b) or default_use_fpu) for b in baselines
+        )
+        weighted_updates = [scale_state_dict(u.update, w) for u, w in zip(client_updates, weights)] if need_weighted_cpu else []
+        raw_updates = [u.update for u in client_updates]
         norm_labels = _attack_labels([u.update_norm for u in client_updates])
 
         for idx, update in enumerate(client_updates):
@@ -195,6 +217,7 @@ def run(config_path: str | Path) -> Path:
                 "round": round_id,
                 "baseline": "plain_fedavg",
                 "scheme": "plaintext",
+                "preprocess_backend": "none",
                 "train_ms": train_ms,
                 "round_ms": train_ms,
                 "num_clients": len(client_updates),
@@ -234,14 +257,36 @@ def run(config_path: str | Path) -> Path:
                 seed=int(config.get("seed", 2026)) + round_id,
                 calibration_path=calibration_path,
             )
-            sim_result = backend.aggregate_updates(weighted_updates, layout, reference=plain_aggregate)
+            use_fpu = is_fpu_baseline(baseline) or default_use_fpu
+            if use_fpu:
+                if baseline not in fpu_runners:
+                    merged_fpu = baseline_fpu_overrides(baseline, fpu_base_cfg)
+                    fpu_rt_cfg = FPURuntimeConfig.from_dict(
+                        merged_fpu,
+                        sim_he_clip_norm=sim_he_cfg.get("clip_norm"),
+                        sim_he_quant_bits=int(sim_he_cfg.get("quant_bits", 0) or 0),
+                    )
+                    fpu_runners[baseline] = FPURunner(fpu_rt_cfg, device=device)
+                sim_result = backend.aggregate_updates_fpu(
+                    raw_updates=raw_updates,
+                    client_weights=weights,
+                    layout=layout,
+                    reference=plain_aggregate,
+                    fpu_runner=fpu_runners[baseline],
+                )
+            else:
+                sim_result = backend.aggregate_updates(weighted_updates, layout, reference=plain_aggregate)
+
             errors = error_decomposition(plain_aggregate, sim_result.pack_plain_update, sim_result.aggregate_update)
             round_ms = train_ms + sum(sim_result.timings.values())
             row = {
                 "run_id": run_id,
                 "round": round_id,
                 "baseline": baseline,
-                "scheme": "SimHE",
+                "scheme": sim_result.metadata.get("scheme", "SimHE"),
+                "preprocess_backend": sim_result.metadata.get("preprocess_backend", "torch"),
+                "fpu_kernel_ms": float(sim_result.metadata.get("fpu_kernel_ms", 0.0)),
+                "fpu_hbm_gbps": float(sim_result.metadata.get("fpu_hbm_gbps", 0.0)),
                 "train_ms": train_ms,
                 "round_ms": round_ms,
                 "num_clients": len(client_updates),
